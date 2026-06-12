@@ -1,0 +1,36 @@
+model:
+  name: XiaomiMiMo/MiMo-V2.5-Pro-FP4-DFlash
+  hidden_size: 6144
+  num_layers: 70
+  num_experts: 384
+  top_k: 8
+  mxfp4_block_size: 32
+  dflash_block_size: 8
+  swa_window: 128
+  dflash_capture_layers: [0, 15, 31, 47, 69]
+
+hardware:
+  gpu: B300
+  num_gpus: 4
+  sm_per_gpu: 160
+  hbm_gb_per_gpu: 288
+  hbm_tbps_per_gpu: 8.0
+  nvlink_bidirectional_tbps_per_gpu: 1.8
+
+parallelism:
+  tp: 4
+  ep: 4
+  experts_per_gpu: 96
+
+runtime:
+  attention_backend: fa4
+  moe_runner_backend: flashinfer_mxfp4
+  speculative_algorithm: DFLASH
+  speculative_num_draft_tokens: 8
+  page_size_candidates: [1, 16, 128]
+
+budgets:
+  target_accepted_tps: [2000, 3000]
+  verify_cycle_ms_target: [2.0, 3.0]
+  host_gap_us_p95_max: 20
+  gpu_idle_pct_p95_max: 5

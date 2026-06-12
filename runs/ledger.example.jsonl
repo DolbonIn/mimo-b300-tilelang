@@ -1,0 +1,1 @@
+{"schema_version":"1.0","run_id":"example","timestamp_utc":"2026-06-12T00:00:00Z","experiment_id":"M0_ACCEPT_SGLANG_BASELINE","status":"planned","git_sha":null,"command":"dry-run","params":{},"metrics":{},"artifacts":[],"decision":"pending","notes":"example"}

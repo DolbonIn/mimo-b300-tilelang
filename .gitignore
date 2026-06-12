@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.venv/
+build/
+dist/
+*.egg-info/
+*.qdrep
+*.nsys-rep
+*.ncu-rep
+runs/artifacts/
+runs/*.log
+runs/ledger.jsonl
+reports/*.html
+reports/*.csv

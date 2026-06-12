@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mimo-b300-tilelang"
+version = "0.1.0"
+description = "Experiment harness and TileLang kernel skeletons for MiMo-V2.5-Pro-FP4-DFlash on 4x B300"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [{name = "MiMo B300 TileLang Lab"}]
+dependencies = ["numpy>=1.24"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "ruff>=0.5"]
+gpu = ["torch>=2.6"]
+
+[project.scripts]
+mimo-list-experiments = "mimo_b300_tilelang.experiments.catalog:main"
+mimo-record-run = "mimo_b300_tilelang.experiments.ledger:main"
+mimo-summarize-results = "mimo_b300_tilelang.experiments.summarize:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"

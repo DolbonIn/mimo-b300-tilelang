@@ -1,0 +1,578 @@
+{
+  "schema_version": "1.0",
+  "created_for": "MiMo-V2.5-Pro-FP4-DFlash on 4x B300 with TileLang",
+  "model_constants": {
+    "hidden_size": 6144,
+    "num_layers": 70,
+    "num_experts": 384,
+    "top_k": 8,
+    "mxfp4_block_size": 32,
+    "dflash_block_size": 8,
+    "swa_window": 128,
+    "dflash_capture_layers": [
+      0,
+      15,
+      31,
+      47,
+      69
+    ]
+  },
+  "experiments": [
+    {
+      "id": "M0_ACCEPT_SGLANG_BASELINE",
+      "phase": "M0-correctness-baseline",
+      "title": "SGLang + FlashInfer MXFP4 + DFlash reference acceptance baseline",
+      "hypothesis": "Before replacing kernels, DFlash acceptance must approach the published block-8 acceptance regime. If accept length stays near 1-2, kernel work cannot reach 2k+ accepted TPS.",
+      "implementation_hook": "SGLang launch_server with --attention-backend fa4/fa3 and --moe-runner-backend flashinfer_mxfp4; parse generated logs and API token stream.",
+      "scenario_matrix": {
+        "tp_ep": [
+          "tp4_ep4",
+          "tp4_ep1",
+          "tp2_ep2"
+        ],
+        "attention_backend": [
+          "fa4",
+          "fa3",
+          "flashinfer"
+        ],
+        "page_size": [
+          1,
+          16,
+          128
+        ],
+        "prompt_sets": [
+          "coding_webdev_64",
+          "math500_64",
+          "agent_swe_64",
+          "mtbench_32"
+        ],
+        "concurrency": [
+          1,
+          2,
+          4
+        ],
+        "draft_tokens": [
+          8
+        ]
+      },
+      "metrics": [
+        "accept_length_mean",
+        "accept_length_p50",
+        "accept_length_p95",
+        "output_tps",
+        "verify_cycle_ms",
+        "draft_ms",
+        "host_gap_us",
+        "gpu_idle_pct",
+        "greedy_exact"
+      ],
+      "artifacts": [
+        "sglang_server.log",
+        "requests.jsonl",
+        "acceptance.csv",
+        "nsys.qdrep"
+      ],
+      "decision_rule": "GO only if greedy exactness passes and accept_length_mean >= 4.0 for at least one coding/math scenario; otherwise branch to M0_DFLASH_ARTIFACT_VARIANTS."
+    },
+    {
+      "id": "M0_DFLASH_ARTIFACT_VARIANTS",
+      "phase": "M0-correctness-baseline",
+      "title": "DFlash artifact/hidden-state/mask/position semantic sweep",
+      "hypothesis": "Low acceptance is more likely caused by DFlash semantic mismatch than by kernel speed. Hidden capture layers, mask embedding, compact-window cache_loc and position ids must be isolated.",
+      "implementation_hook": "Instrument SGLang DFlash path; dump captured hidden states, mask embedding hashes, draft logits, target verify logits and accept positions.",
+      "scenario_matrix": {
+        "capture_layers": [
+          "[0,15,31,47,69]",
+          "final_only",
+          "all_declared"
+        ],
+        "mask_embedding_source": [
+          "sidecar_pt",
+          "model_state_dict",
+          "zero_control"
+        ],
+        "position_offset": [
+          -1,
+          0,
+          1
+        ],
+        "compact_window": [
+          true,
+          false
+        ],
+        "cache_loc_policy": [
+          "sglang_default",
+          "absolute_position",
+          "window_relative"
+        ],
+        "attention_sink": [
+          0,
+          4,
+          8,
+          16
+        ]
+      },
+      "metrics": [
+        "hidden_cosine_by_layer",
+        "draft_logit_max_abs_diff",
+        "target_logit_max_abs_diff",
+        "accept_length_mean",
+        "first_reject_position_histogram"
+      ],
+      "artifacts": [
+        "hidden_dumps/*.pt",
+        "dflash_debug.jsonl",
+        "acceptance_by_variant.csv"
+      ],
+      "decision_rule": "Promote the first variant that recovers accept_length_mean >= 5.0 in coding; freeze it as DFlash semantic lock."
+    },
+    {
+      "id": "M1_MXFP4_DEQUANT_BITEXACT",
+      "phase": "M1-kernel-correctness",
+      "title": "MXFP4 packed uint8 + E8M0 scale bit-exactness test",
+      "hypothesis": "TileLang kernels must use the same low/high nibble order and E2M1/E8M0 semantics as SGLang/FlashInfer before GEMM replacement.",
+      "implementation_hook": "src/mimo_b300_tilelang/mxfp4.py vs SGLang MXFP4QuantizeUtil and FlashInfer quant_info tensors.",
+      "scenario_matrix": {
+        "shapes": [
+          "[1,6144]",
+          "[8,6144]",
+          "[128,6144]",
+          "[384,2048,6144]"
+        ],
+        "block_size": [
+          32
+        ],
+        "scale_layout": [
+          "K32",
+          "interleaved_sm90",
+          "candidate_b300"
+        ],
+        "dtype": [
+          "bf16",
+          "fp32"
+        ]
+      },
+      "metrics": [
+        "packed_equal",
+        "scale_equal",
+        "dequant_max_abs_diff",
+        "dequant_cosine",
+        "nan_count"
+      ],
+      "artifacts": [
+        "mxfp4_reference_vectors.pt",
+        "mxfp4_compare.csv"
+      ],
+      "decision_rule": "No TileLang GEMM tuning until dequant_max_abs_diff <= 1e-3 for bf16 output or exact packed/scale equality for synthetic vectors."
+    },
+    {
+      "id": "M1_TILELANG_MOE_GEMM_SWEEP",
+      "phase": "M1-kernel-performance",
+      "title": "TileLang W4A16 MXFP4 expert GEMM sweep against FlashInfer fused MoE",
+      "hypothesis": "B300 small-M decode is dominated by expert GEMM memory movement and launch overhead; tile shape and persistent grouping can outperform unfused operator-by-operator paths only after grouped routing is stable.",
+      "implementation_hook": "src/mimo_b300_tilelang/kernels/tilelang_mxfp4_expert_gemm.py template; SGLang fused func wrapper in sglang_ext/tilelang_moe_runner.py.",
+      "scenario_matrix": {
+        "M_tokens": [
+          1,
+          2,
+          4,
+          8,
+          16,
+          32,
+          64
+        ],
+        "K_hidden": [
+          6144
+        ],
+        "N_intermediate_partition": [
+          1024,
+          1536,
+          2048,
+          3072,
+          4096
+        ],
+        "block_M": [
+          1,
+          2,
+          4,
+          8,
+          16
+        ],
+        "block_N": [
+          64,
+          128,
+          256
+        ],
+        "block_K": [
+          64,
+          128,
+          256
+        ],
+        "num_stages": [
+          3,
+          4,
+          5
+        ],
+        "threads": [
+          128,
+          256,
+          384
+        ],
+        "expert_distribution": [
+          "single_hot",
+          "uniform_384",
+          "zipf_1p2",
+          "captured_live"
+        ]
+      },
+      "metrics": [
+        "kernel_us",
+        "tokens_per_s_kernel",
+        "dram_gbps",
+        "l2_hit_rate",
+        "tensor_active_pct",
+        "sm_active_pct",
+        "long_scoreboard_pct",
+        "barrier_stall_pct",
+        "output_max_abs_diff"
+      ],
+      "artifacts": [
+        "autotune_moe.csv",
+        "ncu_moe_*.ncu-rep",
+        "tilelang_generated/*.cu"
+      ],
+      "decision_rule": "Keep configs on Pareto frontier: correctness pass, >= FlashInfer p50 or <= 5% slower with lower jitter; reject any config with p95 > 1.3*p50."
+    },
+    {
+      "id": "M1_ROUTE_PERMUTE_TOPK",
+      "phase": "M1-kernel-correctness",
+      "title": "Top-8 route, bucket append and expert dispatch stress test",
+      "hypothesis": "Route/permute overhead and expert imbalance can erase GEMM gains; top-k exactness and bucket layout must be measured independently.",
+      "implementation_hook": "SGLang TopKOutput passthrough vs custom fused route_permute kernel; compare token_selected_experts/token_final_scales.",
+      "scenario_matrix": {
+        "tokens": [
+          1,
+          8,
+          32,
+          128,
+          512
+        ],
+        "experts": [
+          384
+        ],
+        "top_k": [
+          8
+        ],
+        "route_distribution": [
+          "uniform",
+          "single_expert",
+          "zipf_1p1",
+          "zipf_1p5",
+          "live_trace"
+        ],
+        "bucket_policy": [
+          "atomic_append",
+          "prefix_sum",
+          "persistent_queue"
+        ]
+      },
+      "metrics": [
+        "topk_id_exact",
+        "topk_weight_max_abs_diff",
+        "permute_us",
+        "combine_us",
+        "expert_load_cv",
+        "atomic_replay_pct"
+      ],
+      "artifacts": [
+        "route_trace.jsonl",
+        "expert_histograms.csv",
+        "ncu_route.ncu-rep"
+      ],
+      "decision_rule": "Move to fused persistent MoE only when topk exactness is true and route+permute+combine p95 < 10% of MoE GEMM p95."
+    },
+    {
+      "id": "M2_SWA128_ATTENTION_TILELANG",
+      "phase": "M2-attention-fusion",
+      "title": "TileLang SWA window=128 decode kernel vs FA4/FlashInfer backend",
+      "hypothesis": "MiMo SWA layers have constant KV window and are good candidates for TileLang split-KV/persistent attention, while global layers should initially remain FA4 reference.",
+      "implementation_hook": "Implement src/mimo_b300_tilelang/kernels/swa_decode_tilelang.py from TileLang FlashMLA/attention patterns.",
+      "scenario_matrix": {
+        "batch_tokens": [
+          1,
+          2,
+          4,
+          8,
+          16
+        ],
+        "window": [
+          128
+        ],
+        "q_heads": [
+          128
+        ],
+        "kv_heads": [
+          8
+        ],
+        "qk_head_dim": [
+          192
+        ],
+        "v_head_dim": [
+          128
+        ],
+        "split_kv": [
+          1,
+          2,
+          4,
+          8
+        ],
+        "page_size": [
+          1,
+          16,
+          128
+        ]
+      },
+      "metrics": [
+        "kernel_us",
+        "l2_hit_rate",
+        "dram_gbps",
+        "sm_active_pct",
+        "output_max_abs_diff",
+        "softmax_stability_failures"
+      ],
+      "artifacts": [
+        "swa_compare.csv",
+        "ncu_swa_*.ncu-rep"
+      ],
+      "decision_rule": "Replace SWA layers only if correctness holds and p95 <= reference p95; otherwise fuse RMS/RoPE/KV around existing FA4 first."
+    },
+    {
+      "id": "M2_FUSED_SMALL_OPS",
+      "phase": "M2-attention-fusion",
+      "title": "RMSNorm + QKV + RoPE + KV write fusion sweep",
+      "hypothesis": "At 1000+ TPS, small operators such as RMSNorm, RoPE, KV writes and metadata become visible execution gaps; fusing them may improve end-to-end more than optimizing attention alone.",
+      "implementation_hook": "TileLang/CUDA fused small-op kernels around SGLang attention backend; NVTX ranges per layer.",
+      "scenario_matrix": {
+        "fusion_group": [
+          "rms_only",
+          "rms_qkv",
+          "rms_qkv_rope",
+          "rms_qkv_rope_kvwrite",
+          "full_with_swa"
+        ],
+        "sequence_position": [
+          128,
+          4096,
+          65536,
+          1048576
+        ],
+        "concurrency": [
+          1,
+          2,
+          4
+        ],
+        "kv_layout": [
+          "paged",
+          "contiguous_window128",
+          "hybrid"
+        ]
+      },
+      "metrics": [
+        "operator_count",
+        "launch_count",
+        "host_gap_us",
+        "kernel_us_by_group",
+        "global_store_bytes",
+        "l2_hit_rate",
+        "greedy_exact"
+      ],
+      "artifacts": [
+        "small_ops_timeline.csv",
+        "nsys_small_ops.qdrep"
+      ],
+      "decision_rule": "Keep fusion groups that reduce exposed cycle time without increasing output diff; reject if register pressure reduces occupancy enough to hurt p95."
+    },
+    {
+      "id": "M3_CUDA_GRAPH_PERSISTENT_LOOP",
+      "phase": "M3-runtime-scheduling",
+      "title": "CUDA Graph and persistent work queue vs per-layer launch execution",
+      "hypothesis": "Operator launch gaps must be removed before 2-3k accepted TPS is realistic; persistent loop should make GPU timeline continuous.",
+      "implementation_hook": "csrc/persistent_engine.cu skeleton; compare eager SGLang, CUDA Graph capture, and persistent queue prototype.",
+      "scenario_matrix": {
+        "mode": [
+          "eager",
+          "cuda_graph",
+          "persistent_queue"
+        ],
+        "cycle_budget_ms": [
+          1,
+          2,
+          3,
+          4
+        ],
+        "concurrency": [
+          1,
+          2,
+          4
+        ],
+        "dflash_acceptance_assumption": [
+          1.5,
+          4.0,
+          6.0,
+          7.0
+        ]
+      },
+      "metrics": [
+        "host_launch_count",
+        "host_gap_us",
+        "gpu_idle_pct",
+        "cycle_ms_p50",
+        "cycle_ms_p95",
+        "accepted_tps_estimate",
+        "exposed_nccl_us"
+      ],
+      "artifacts": [
+        "nsys_persistent_*.qdrep",
+        "cycle_budget.csv",
+        "scheduler_events.jsonl"
+      ],
+      "decision_rule": "Persistent path becomes default only when p95 cycle jitter < 20% and host gaps vanish from steady-state decode."
+    },
+    {
+      "id": "M3_DFLASH_VERIFY_ACCEPT_FUSION",
+      "phase": "M3-runtime-scheduling",
+      "title": "DFlash draft/verify/logits/accept scan fusion",
+      "hypothesis": "Block-8 DFlash wins only when draft overhead, LM head/top-k and accept scan are kept off the critical path and not relaunched as separate micro-ops.",
+      "implementation_hook": "Fuse draft logits argmax/topk, target verify logits compare, accept-length scan and commit metadata.",
+      "scenario_matrix": {
+        "block_size": [
+          8
+        ],
+        "accept_pattern": [
+          "all_accept",
+          "reject_at_1",
+          "reject_at_4",
+          "reject_at_8",
+          "live_trace"
+        ],
+        "lm_head_policy": [
+          "full_vocab",
+          "candidate_restricted",
+          "sharded_top1"
+        ],
+        "commit_policy": [
+          "host",
+          "device_queue",
+          "persistent_device_queue"
+        ]
+      },
+      "metrics": [
+        "draft_ms",
+        "verify_ms",
+        "lm_head_us",
+        "accept_scan_us",
+        "commit_us",
+        "accepted_tokens_per_cycle",
+        "lossless_match"
+      ],
+      "artifacts": [
+        "dflash_fusion.csv",
+        "ncu_dflash_accept.ncu-rep"
+      ],
+      "decision_rule": "Accept fusion if lossless_match is true and exposed LM/accept overhead <= 5% of verify cycle."
+    },
+    {
+      "id": "M4_4GPU_TP4_EP4_BALANCE",
+      "phase": "M4-4gpu-system",
+      "title": "4×B300 TP4/EP4 expert placement, communication overlap and load balance",
+      "hypothesis": "4 GPUs can only approach target TPS if TP all-reduce, EP token dispatch/combine and expert imbalance are hidden behind compute.",
+      "implementation_hook": "SGLang TP/EP launch + custom expert placement maps + NCCL/NVTX traces.",
+      "scenario_matrix": {
+        "parallelism": [
+          "tp4_ep4",
+          "tp4_logical_ep32",
+          "tp2_ep4",
+          "tp1_ep4"
+        ],
+        "expert_placement": [
+          "contiguous_96",
+          "hash_balanced",
+          "live_hot_expert_rebalanced"
+        ],
+        "overlap": [
+          "none",
+          "moe_compute_overlap",
+          "attention_moe_overlap",
+          "full_persistent"
+        ],
+        "prompt_set": [
+          "coding",
+          "math",
+          "agent",
+          "mixed"
+        ]
+      },
+      "metrics": [
+        "gpu_idle_pct_by_rank",
+        "nvlink_gbps",
+        "nccl_exposed_us",
+        "expert_load_cv",
+        "cycle_ms_p95",
+        "output_tps",
+        "accepted_tps"
+      ],
+      "artifacts": [
+        "rank_timeline_*.csv",
+        "nsys_4gpu.qdrep",
+        "expert_placement.json"
+      ],
+      "decision_rule": "Reject placement if any rank has >10% idle p95 or exposed communication exceeds 10% cycle budget."
+    },
+    {
+      "id": "M4_JITTER_1MS_NSYS",
+      "phase": "M4-4gpu-system",
+      "title": "1ms-bucket Nsight Systems jitter budget and regression gate",
+      "hypothesis": "Mean TPS hides microsecond fragmentation; a 1ms bucketed GPU timeline must become the regression gate for 2-3k TPS work.",
+      "implementation_hook": "Parse Nsight SQLite export into per-rank 1ms buckets; correlate kernel gaps with ledger metrics.",
+      "scenario_matrix": {
+        "bucket_ms": [
+          1
+        ],
+        "run_length_tokens": [
+          256,
+          512,
+          2048
+        ],
+        "warmup_tokens": [
+          64
+        ],
+        "concurrency": [
+          1,
+          2,
+          4
+        ],
+        "mode": [
+          "baseline",
+          "tilelang_moe",
+          "persistent",
+          "full"
+        ]
+      },
+      "metrics": [
+        "busy_pct_per_bucket",
+        "gap_us_p50",
+        "gap_us_p95",
+        "gap_count",
+        "kernel_count_per_token",
+        "cycle_ms_p50",
+        "cycle_ms_p99"
+      ],
+      "artifacts": [
+        "nsys_sqlite.db",
+        "jitter_buckets.csv",
+        "jitter_report.md"
+      ],
+      "decision_rule": "Every optimization PR must include before/after jitter buckets; reject if TPS improves but p99 jitter worsens >20%."
+    }
+  ]
+}
